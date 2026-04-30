@@ -29,7 +29,7 @@ get_specific_hspc_metacell <- function(seurat_obj, hspc_type){
   #
   metacells.GE <- supercell_GE(Seurat::GetAssayData(hspc_seurat, layer = 'counts'),
                                metacells$membership,
-                               mode = 'sum')
+                               mode = 'average')
   #
   #
   colnames(metacells.GE) <- as.character(1:ncol(metacells.GE))
