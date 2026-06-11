@@ -1,6 +1,51 @@
 library(Seurat)
 library(CellChat)
+library(Matrix)
 
+options(Seurat.object.assay.version = "v5")
+
+get_blood_and_immune <- function(){
+  # READ IN THE NICHE CELL DATA (https://www.nature.com/articles/s41556-019-0439-6)
+  
+  load(paste("NicheData10x.rda", sep=""))
+  NicheData10x <- UpdateSeuratObject(NicheData10x)
+  true_bm <- subset(x = NicheData10x, idents = c('B cell',
+                                                 'Dendritic cells',
+                                                 'Eo/Baso prog.',
+                                                 'Ery prog.',
+                                                 'Ery/Mk prog.',
+                                                 'Erythroblasts',
+                                                 'Gran/Mono prog.',
+                                                 'LMPPs',
+                                                 'Mk prog.',
+                                                 'Mono prog.',
+                                                 'Monocytes',
+                                                 'NK cells',
+                                                 'Neutro prog.',
+                                                 'Neutrophils',
+                                                 'T cells',
+                                                 'large pre-B.',
+                                                 'pro-B',
+                                                 'small pre-B.'))
+  return(true_bm)
+}
+
+get_bone_marrow_niche <- function(){
+  # https://www.frontiersin.org/articles/10.3389/fcell.2021.622519/full#h4
+  
+  gNiche_seurat <- readRDS("bone-marrow-seurat.rds")
+  Idents(gNiche_seurat) <- "labelsimple"
+  #gNiche_seurat <- subset(x = gNiche_seurat, idents = c("MSPC-Adipo","MSPC-Osteo"))
+  gNiche_seurat <- subset(x = gNiche_seurat, idents = c("Chondrocytes","EC-Arteriar","EC-Arteriolar","EC-Sinusoidal",
+                                                        "Fibroblasts","MSPC-Adipo","MSPC-Osteo","Myofibroblasts","Osteo",         
+                                                        "Osteoblasts","Pericytes","Schwann-cells","Smooth-muscle" ))
+  # C Chondrocytes EC-Arteriar EC-Arteriolar EC-Sinusoidal Fibroblasts MSPC-Adipo MSPC-Osteo Myofibroblasts Osteo Osteoblasts Pericytes Schwann-cells Smooth-muscle
+  # Do I need to keep C? Cycling?
+  #gNiche_seurat = subset(x = gNiche_seurat, downsample = 200)
+  gNiche_seurat@assays$RNA@counts = gNiche_seurat@assays$RNA@data
+  DefaultAssay(gNiche_seurat) <- "RNA"
+  return(gNiche_seurat)
+}
 
 get_specific_hspc_metacell <- function(seurat_obj, hspc_type){
   
@@ -27,9 +72,9 @@ get_specific_hspc_metacell <- function(seurat_obj, hspc_type){
                                    n.pc = 50,
                                    genes.use = Seurat::VariableFeatures(hspc_seurat))
   #
-  metacells.GE <- supercell_GE(Seurat::GetAssayData(hspc_seurat, layer = 'counts'),
+  metacells.GE <- SuperCell::supercell_GE(Seurat::GetAssayData(hspc_seurat, layer = 'counts'),
                                metacells$membership,
-                               mode = 'average')
+                               mode = 'sum')
   #
   #
   colnames(metacells.GE) <- as.character(1:ncol(metacells.GE))
@@ -45,7 +90,6 @@ get_specific_hspc_metacell <- function(seurat_obj, hspc_type){
   
   metacells.seurat <- subset(metacells.seurat, size >= 10)
   
-  
   metacells.seurat <- subset(metacells.seurat, downsample = 500)
   
   Idents(metacells.seurat) <- seq(1,500)
@@ -55,8 +99,8 @@ get_specific_hspc_metacell <- function(seurat_obj, hspc_type){
 }
 
 setup_cellchat <- function(dataset, varfeatpath){
-  cellchat <- createCellChat(object = dataset)
-  CellChatDB <- updateCellChatDB()
+  cellchat <- createCellChat(object = dataset, assay = 'RNA')
+  CellChatDB <- CellChatDB.mouse
   cellchat@DB <- CellChatDB
   #CellChatDB.use = subsetDB(CellChatDB, search = c("NOTCH", "IL7"), key = "pathway_name")
   #cellchat@DB = CellChatDB.use
@@ -70,34 +114,80 @@ setup_cellchat <- function(dataset, varfeatpath){
   gc()
   
   cellchat <- identifyOverExpressedInteractions(cellchat)
-  cellchat <- projectData(cellchat, PPI.mouse)
   
   return(cellchat)
 }
 
 # LOAD IN ALL SINGLE-CELL RNA-SEQ DATA
-load("../data/scRNAseq/hspc_seurat.rda")
-load("../data/scRNAseq/bloodAndImmune_seurat.rda")
-load("../data/scRNAseq/boneMarrowNiche_seurat.rda")
+load("hspc_seurat.rda")
+BloodAndImmune <- get_blood_and_immune()
+BoneMarrowNiche <- get_bone_marrow_niche()
+
+fix_counts <- function(obj) {
+  counts <- GetAssayData(obj, assay = "RNA", layer = "data")
+  counts <- as(counts, "dgCMatrix")
+  obj[["RNA"]] <- CreateAssay5Object(counts = counts)
+  obj
+}
+
+hspc <- fix_counts(hspc)
+BoneMarrowNiche <- fix_counts(BoneMarrowNiche)
+BloodAndImmune <- fix_counts(BloodAndImmune)
+
+BloodAndImmune@meta.data$orig.ident <- BloodAndImmune@active.ident
+BoneMarrowNiche@meta.data$orig.ident <- BoneMarrowNiche@active.ident
+
+# 1 merge objects and process
+merged_obj <- merge(hspc, y = c(BoneMarrowNiche, BloodAndImmune))
+merged_obj <- NormalizeData(merged_obj) |> FindVariableFeatures() |> ScaleData() |> RunPCA()
+
+# 2 integrate (RPCA)
+integrated_obj <- IntegrateLayers(
+  object = merged_obj, method = RPCAIntegration,
+  orig.reduction = "pca", new.reduction = "integrated.rpca"
+)
+
+# 3 downstream analysis
+integrated_obj <- FindNeighbors(integrated_obj, reduction = "integrated.rpca", dims = 1:30) |> 
+  FindClusters(resolution = 0.5) |> RunUMAP(reduction = "integrated.rpca", dims = 1:30)
+
+integrated_obj@active.ident <- factor(integrated_obj$orig.ident)
+
+DimPlot(integrated_obj, reduction = 'umap', group.by = 'orig.ident',
+        label=TRUE, repel = TRUE, label.size = 4, raster = FALSE)
+
+
+min(integrated_obj$nFeature_RNA)
+max(integrated_obj$nFeature_RNA)
+mean(integrated_obj$nFeature_RNA)
+
+abundance = table(Idents(integrated_obj))
+write.csv(abundance, "scRNAseq_population_abundance.csv")
+
+CellChatDB <- CellChatDB.mouse
+cellchat_gene_list <- CellChatDB$geneInfo$Symbol
+int_gene_list <- rownames(integrated_obj)
+overlapping_genes <- intersect(cellchat_gene_list, int_gene_list)
 
 # SELECT HSPC TO DO CELLCHAT AT SINGLE-CELL LEVEL
 hspc_for_single_cell = 'HSC'
-single_cell_HSPC <- get_specific_hspc_metacell(HSPC, hspc_for_single_cell)
+single_cell_HSPC <- get_specific_hspc_metacell(integrated_obj, hspc_for_single_cell)
+single_cell_HSPC <- NormalizeData(single_cell_HSPC)
 
-# MERGE ALL DATA INTO ONE SEURAT OBJECT
-bm_hspc <- merge(BoneMarrowNiche, HSPC)
-bm_hspc_hm <- merge(bm_hspc, single_cell_HSPC)
-All_bm_hspc <- merge(bm_hspc_hm, BloodAndImmune)
+All_bm_hspc <- merge(integrated_obj, single_cell_HSPC)
 
 All_bm_hspc[['RNA']] <- JoinLayers(All_bm_hspc[['RNA']])
 
-# NORMALIZE DATA
-All_bm_hspc <- NormalizeData(All_bm_hspc)
+common.cells <- intersect(colnames(All_bm_hspc@assays$RNA$data), rownames(All_bm_hspc@meta.data))
+expr <- All_bm_hspc@assays$RNA$data[, common.cells, drop = FALSE]
+meta <- All_bm_hspc@meta.data[common.cells, , drop = FALSE]
+
+rownames(All_bm_hspc@meta.data) <- colnames(All_bm_hspc@assays$RNA)
 
 # SET UP CELLCHAT OBJECT
-cellchat <- setup_cellchat(All_bm_hspc, "../data/scRNAseq/varfeats/cellchat_varfeats.rda")
+cellchat <- setup_cellchat(All_bm_hspc, "cellchat_varfeats.rda")
 # REMOVE FILES YOU DON'T NEED, COMPUTING ACROSS THE CELLCHAT OBJECT WILL TAKE LOTS OF ROOM
-rm(All_bm_hspc, bm_hspc, bm_hspc_hm, bm_niche, doi, hspc, true_bm)
+rm(All_bm_hspc, hspc, BoneMarrowNiche, BloodAndImmune, single_cell_HSPC)
 gc()
 
 # COMPUTE COMMUNICATION ON THE CELLCHAT OBJECT
